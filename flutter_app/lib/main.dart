@@ -1,7 +1,11 @@
-// ignore_for_file: deprecated_member_use
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const MethodChannel _impactNativeChannel = MethodChannel('com.quadcore.impact/native');
+const String _kImpactFormsKey = 'impact_saved_forms_v1';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -94,6 +98,33 @@ class FormQuestion {
       isRequired: isRequired ?? this.isRequired,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'type': type.name,
+        'options': options,
+        'scaleMin': scaleMin,
+        'scaleMax': scaleMax,
+        'scaleMinLabel': scaleMinLabel,
+        'scaleMaxLabel': scaleMaxLabel,
+        'isRequired': isRequired,
+      };
+
+  factory FormQuestion.fromJson(Map<String, dynamic> json) => FormQuestion(
+        id: json['id']?.toString() ?? '',
+        title: json['title']?.toString() ?? '',
+        type: QuestionType.values.firstWhere(
+          (e) => e.name == json['type'],
+          orElse: () => QuestionType.multipleChoice,
+        ),
+        options: (json['options'] as List? ?? []).map((e) => e.toString()).toList(),
+        scaleMin: (json['scaleMin'] as num?)?.toInt() ?? 1,
+        scaleMax: (json['scaleMax'] as num?)?.toInt() ?? 5,
+        scaleMinLabel: json['scaleMinLabel']?.toString() ?? 'Poor',
+        scaleMaxLabel: json['scaleMaxLabel']?.toString() ?? 'Excellent',
+        isRequired: json['isRequired'] as bool? ?? true,
+      );
 }
 
 class FormResponse {
@@ -108,6 +139,20 @@ class FormResponse {
     required this.respondentName,
     required this.answers,
   });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'submittedAt': submittedAt.toIso8601String(),
+        'respondentName': respondentName,
+        'answers': answers,
+      };
+
+  factory FormResponse.fromJson(Map<String, dynamic> json) => FormResponse(
+        id: json['id']?.toString() ?? '',
+        submittedAt: DateTime.tryParse(json['submittedAt']?.toString() ?? '') ?? DateTime.now(),
+        respondentName: json['respondentName']?.toString() ?? 'Anonymous',
+        answers: Map<String, dynamic>.from(json['answers'] as Map? ?? {}),
+      );
 }
 
 class FormModel {
@@ -131,6 +176,32 @@ class FormModel {
     List<FormResponse>? responses,
   })  : questions = questions ?? [],
         responses = responses ?? [];
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'description': description,
+        'createdAt': createdAt.toIso8601String(),
+        'isAcceptingResponses': isAcceptingResponses,
+        'headerColor': headerColor.toARGB32(),
+        'questions': questions.map((q) => q.toJson()).toList(),
+        'responses': responses.map((r) => r.toJson()).toList(),
+      };
+
+  factory FormModel.fromJson(Map<String, dynamic> json) => FormModel(
+        id: json['id']?.toString() ?? '',
+        title: json['title']?.toString() ?? '',
+        description: json['description']?.toString() ?? '',
+        createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ?? DateTime.now(),
+        isAcceptingResponses: json['isAcceptingResponses'] as bool? ?? true,
+        headerColor: Color((json['headerColor'] as num?)?.toInt() ?? 0xFF673AB7),
+        questions: (json['questions'] as List? ?? [])
+            .map((e) => FormQuestion.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        responses: (json['responses'] as List? ?? [])
+            .map((e) => FormResponse.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
 }
 
 // -------------------------------------------------------------
@@ -193,15 +264,78 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final List<FormModel> _forms = [];
+  final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
   String _selectedFilter = 'All'; // 'All', 'Active', 'With Responses'
 
   @override
   void initState() {
     super.initState();
-    _seedInitialForms();
+    WidgetsBinding.instance.addObserver(this);
+    _loadForms();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
+  }
+
+  Future<void> _loadForms() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kImpactFormsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        final loaded = decoded
+            .map((e) => FormModel.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+        if (mounted) {
+          setState(() {
+            _forms
+              ..clear()
+              ..addAll(loaded);
+          });
+          return;
+        }
+      }
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _forms.clear();
+        _seedInitialForms();
+      });
+      await _saveForms();
+    }
+  }
+
+  Future<void> _saveForms() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final encoded = jsonEncode(_forms.map((f) => f.toJson()).toList());
+      await prefs.setString(_kImpactFormsKey, encoded);
+    } catch (_) {}
+  }
+
+  Future<void> _shareApk() async {
+    try {
+      await _impactNativeChannel.invokeMethod('shareApk');
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Share APK is available on Android devices ($e)')),
+      );
+    }
   }
 
   void _seedInitialForms() {
@@ -354,6 +488,8 @@ class _HomeScreenState extends State<HomeScreen> {
           _forms.insert(0, result);
         }
       });
+      await _saveForms();
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(existingForm != null ? 'Form updated successfully' : 'Form created successfully'),
@@ -376,6 +512,8 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         form.responses.add(result);
       });
+      await _saveForms();
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Response submitted and recorded!'),
@@ -391,7 +529,10 @@ class _HomeScreenState extends State<HomeScreen> {
       MaterialPageRoute(
         builder: (context) => FormResponsesScreen(
           form: form,
-          onResponsesUpdated: () => setState(() {}),
+          onResponsesUpdated: () {
+            setState(() {});
+            _saveForms();
+          },
         ),
       ),
     );
@@ -412,6 +553,7 @@ class _HomeScreenState extends State<HomeScreen> {
               setState(() {
                 _forms.removeWhere((f) => f.id == form.id);
               });
+              _saveForms();
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(content: Text('Form deleted')),
               );
@@ -457,17 +599,22 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: 'Share IMPACT APK',
+            icon: const Icon(Icons.share_outlined),
+            onPressed: _shareApk,
+          ),
+          IconButton(
             tooltip: 'About IMPACT',
             icon: const Icon(Icons.info_outline),
             onPressed: () {
               showAboutDialog(
                 context: context,
                 applicationName: 'IMPACT',
-                applicationVersion: '2.0 (Modernized)',
+                applicationVersion: '1.0 (Flutter)',
                 applicationLegalese: 'Crafted by QuadCore • Interactive Mobile Polling And Consensus Tool',
                 children: const [
                   SizedBox(height: 10),
-                  Text('A modern standalone polling and form platform with live analytics, multiple question types, and Excel spreadsheet export.'),
+                  Text('A standalone offline polling and form platform with persistent local storage, live analytics, multiple question types, and Android CSV export.'),
                 ],
               );
             },
@@ -500,6 +647,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(height: 12),
                 // Search Input
                 TextField(
+                  controller: _searchCtrl,
                   onChanged: (v) => setState(() => _searchQuery = v),
                   decoration: InputDecoration(
                     hintText: 'Search forms by title or description...',
@@ -508,7 +656,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     suffixIcon: _searchQuery.isNotEmpty
                         ? IconButton(
                             icon: const Icon(Icons.clear, size: 18),
-                            onPressed: () => setState(() => _searchQuery = ''),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _searchQuery = '');
+                            },
                           )
                         : null,
                     isDense: true,
@@ -598,9 +749,9 @@ class _HomeScreenState extends State<HomeScreen> {
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
         decoration: BoxDecoration(
-          color: color.withOpacity(0.08),
+          color: color.withValues(alpha: 0.08),
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: color.withOpacity(0.2)),
+          border: Border.all(color: color.withValues(alpha: 0.2)),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1047,7 +1198,7 @@ class _FormBuilderScreenState extends State<FormBuilderScreen> {
         decoration: BoxDecoration(
           color: Colors.white,
           boxShadow: [
-            BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 4, offset: const Offset(0, -2)),
+            BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 4, offset: const Offset(0, -2)),
           ],
         ),
         child: Row(
@@ -1722,7 +1873,7 @@ class _FormResponsesScreenState extends State<FormResponsesScreen> {
     widget.onResponsesUpdated();
   }
 
-  void _exportToCsv() {
+  Future<void> _exportToCsv() async {
     if (widget.form.responses.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Cannot export: No responses recorded yet.')),
@@ -1761,47 +1912,62 @@ class _FormResponsesScreenState extends State<FormResponsesScreen> {
         buffer.writeln(row.join(','));
       }
 
-      // Save to Downloads folder
       final fileName = 'IMPACT_Responses_${widget.form.id}_${DateTime.now().millisecondsSinceEpoch}.csv';
-      final downloadsDir = Directory('C:\\Users\\domen\\Downloads');
-      final targetFile = File('${downloadsDir.path}\\$fileName');
-      targetFile.writeAsStringSync(buffer.toString());
+      final csvText = buffer.toString();
 
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.table_chart, color: Colors.green, size: 48),
-          title: const Text('Excel / CSV Export Ready'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Successfully exported ${widget.form.responses.length} response rows.'),
-              const SizedBox(height: 10),
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade100,
-                  borderRadius: BorderRadius.circular(8),
+      if (Platform.isAndroid) {
+        await _impactNativeChannel.invokeMethod('shareCsv', {
+          'fileName': fileName,
+          'content': csvText,
+        });
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Exported ${widget.form.responses.length} rows to $fileName'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else {
+        final targetFile = File('${Directory.systemTemp.path}${Platform.pathSeparator}$fileName');
+        await targetFile.writeAsString(csvText);
+        if (!mounted) return;
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            icon: const Icon(Icons.table_chart, color: Colors.green, size: 48),
+            title: const Text('Excel / CSV Export Ready'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Successfully exported ${widget.form.responses.length} response rows.'),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    targetFile.path,
+                    style: const TextStyle(fontSize: 12, fontFamily: 'monospace', fontWeight: FontWeight.bold),
+                  ),
                 ),
-                child: Text(
-                  targetFile.path,
-                  style: const TextStyle(fontSize: 12, fontFamily: 'monospace', fontWeight: FontWeight.bold),
-                ),
+                const SizedBox(height: 10),
+                const Text('You can open this file immediately in Microsoft Excel or Google Sheets.', style: TextStyle(fontSize: 12, color: Colors.grey)),
+              ],
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Done'),
               ),
-              const SizedBox(height: 10),
-              const Text('You can open this file immediately in Microsoft Excel or Google Sheets.', style: TextStyle(fontSize: 12, color: Colors.grey)),
             ],
           ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Done'),
-            ),
-          ],
-        ),
-      );
+        );
+      }
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Export failed: $e')),
       );
